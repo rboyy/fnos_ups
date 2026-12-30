@@ -1,5 +1,5 @@
 appname               = ups-watchdog
-version               = 1.0.0
+version               = 2.0.0
 desc                  = 非智能UPS断电保护，Ping局域网设备检测市电，断电自动安全关机保护硬盘数据。
 platform              = x86
 maintainer            = hurui

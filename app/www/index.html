@@ -20,7 +20,7 @@
                 <h1>UPS 看门狗</h1>
             </div>
             <div class="header-right">
-                <span class="version" id="version">v1.0.0</span>
+                <span class="version" id="version">v2.0.0</span>
                 <button class="btn btn-icon" id="btnRefresh" title="刷新">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
                         <path d="M1 4v6h6"/><path d="M23 20v-6h-6"/>
@@ -32,8 +32,9 @@
 
         <!-- 状态栏 -->
         <section class="status-bar" id="statusBar">
-            <div class="status-indicator" id="powerIndicator">
+            <div class="status-indicator" id="powerIndicator" role="status">
                 <span class="dot"></span>
+                <span class="state" id="state"></span>
                 <span class="label">检测中...</span>
             </div>
             <div class="status-stats">
@@ -42,6 +43,15 @@
                 <span id="statConsec">连续: 0</span>
                 <span id="statLastCheck">最后检测: -</span>
             </div>
+        </section>
+
+        <div class="notice" id="notice" role="alert" hidden></div>
+        <section class="countdown" id="countdown" hidden aria-label="关机倒计时">
+            <div>
+                <strong>距关机还有 <span id="seconds" role="timer"></span> 秒</strong>
+                <div id="countdownHint"></div>
+            </div>
+            <button class="btn btn-danger" id="btnCancel" type="button">取消倒计时</button>
         </section>
 
         <!-- 主内容 -->
@@ -55,6 +65,22 @@
                         <button class="btn btn-primary btn-sm" id="btnAddTarget">+ 添加</button>
                     </div>
                     <div class="card-body">
+                        <template id="targetTemplate">
+                            <div class="target-item">
+                                <span class="target-status unknown"></span>
+                                <div class="target-info">
+                                    <div class="target-name"></div>
+                                    <div class="target-ip"></div>
+                                    <div class="target-metrics"></div>
+                                    <div class="target-check"></div>
+                                </div>
+                                <div class="target-actions">
+                                    <button class="btn btn-sm test" title="Ping 测试">Ping</button>
+                                    <button class="btn btn-sm toggle"></button>
+                                    <button class="btn btn-sm delete">删除</button>
+                                </div>
+                            </div>
+                        </template>
                         <div id="targetList" class="target-list">
                             <div class="empty-state">暂无监控目标，请添加</div>
                         </div>
@@ -70,30 +96,30 @@
                         <form id="configForm" class="form">
                             <div class="form-group">
                                 <label for="pingInterval">检测间隔（秒）</label>
-                                <input type="number" id="pingInterval" min="3" max="300" value="10">
+                                <input type="number" required id="pingInterval" min="3" max="300" value="10">
                                 <small>每隔多少秒 Ping 一次目标设备</small>
                             </div>
                             <div class="form-group">
                                 <label for="pingTimeout">Ping 超时（秒）</label>
-                                <input type="number" id="pingTimeout" min="1" max="10" value="3">
+                                <input type="number" required id="pingTimeout" min="1" max="10" value="3">
                                 <small>单次 Ping 的超时时间</small>
                             </div>
                             <div class="form-group">
                                 <label for="failThreshold">失败阈值（次）</label>
-                                <input type="number" id="failThreshold" min="1" max="60" value="6">
-                                <small>连续失败多少次后触发关机</small>
+                                <input type="number" required id="failThreshold" min="1" max="60" value="6">
+                                <small>每个目标分别累计，成功一次即清零</small>
                             </div>
                             <div class="form-group">
                                 <label for="shutdownDelay">关机延迟（秒）</label>
-                                <input type="number" id="shutdownDelay" min="0" max="120" value="30">
-                                <small>关机前等待时间，用于数据同步</small>
+                                <input type="number" required id="shutdownDelay" min="0" max="120" value="30">
+                                <small>倒计时期间继续复检，结束后同步磁盘并关机。设为 0 将跳过等待。</small>
                             </div>
                             <div class="form-group form-check">
                                 <label>
                                     <input type="checkbox" id="allMustFail" checked>
-                                    全部目标不通才关机
+                                    全部启用目标连续失败达标才倒计时
                                 </label>
-                                <small>关闭则任一目标不通即触发</small>
+                                <small>关闭后，任一目标连续失败达标就开始倒计时。</small>
                             </div>
                             <button type="submit" class="btn btn-primary">保存设置</button>
                         </form>
@@ -132,12 +158,11 @@
                 <form id="addTargetForm" class="form">
                     <div class="form-group">
                         <label for="targetIp">IP 地址</label>
-                        <input type="text" id="targetIp" placeholder="192.168.1.1" required
-                               pattern="^(\d{1,3}\.){3}\d{1,3}$">
+                        <input type="text" id="targetIp" placeholder="192.168.1.1" required maxlength="45">
                     </div>
                     <div class="form-group">
                         <label for="targetName">名称（可选）</label>
-                        <input type="text" id="targetName" placeholder="路由器">
+                        <input type="text" id="targetName" placeholder="路由器" maxlength="128">
                     </div>
                     <div class="modal-actions">
                         <button type="button" class="btn modal-cancel-btn">取消</button>

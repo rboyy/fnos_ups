@@ -2,157 +2,120 @@
   <img src="ICON_256.PNG" alt="UPS 看门狗" width="128" />
 </p>
 
-<h1 align="center">UPS 看门狗</h1>
+<h1 align="center">UPS 看门狗 v2.0.0</h1>
 
-<p align="center">
-  <strong>飞牛 fnOS 非智能 UPS 断电保护方案</strong><br />
-  通过 Ping 局域网设备检测市电状态，断电时自动安全关机，保护硬盘和数据安全。
-</p>
+适用于飞牛 fnOS 和没有通讯接口的 UPS。看门狗通过 Ping 局域网内的设备推断是否断电，连续失败达标后开始可取消的关机倒计时。应用和测试使用 Python 3.9+ 标准库，无需 pip、Docker 或前端框架。
 
-<p align="center">
-  <a href="https://github.com/rboyy/fnos_ups/releases"><img src="https://img.shields.io/github/v/release/rboyy/fnos_ups?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=brightgreen" alt="Release" /></a>
-  <a href="https://github.com/rboyy/fnos_ups/blob/main/LICENSE"><img src="https://img.shields.io/github/license/rboyy/fnos_ups" alt="License" /></a>
-  <a href="https://rboyy.github.io/"><img src="https://img.shields.io/badge/%E5%8D%9A%E5%AE%A2-rboyy.github.io-blue" alt="Blog" /></a>
-</p>
+**先确认供电拓扑。** NAS 应由 UPS 供电，监控目标应在市电中断时断电，平时能稳定响应 Ping。若路由器也接在 UPS 上，停电时它可能仍然可达。网线松动、交换机故障和 ICMP 过滤也可能造成误判。请按实际 UPS 续航为检测、倒计时、磁盘同步和系统关机留足时间。
 
----
+## v2 的判定与恢复
 
-## 为什么需要这个？
+每个启用的 IP 单独累计连续失败次数，成功即清零。禁用的目标不参与判定。找不到 ping、权限不足等本机工具故障显示为检测异常，不累计为断电证据。页面上的手动 Ping 仅用于诊断。
 
-很多 NAS 用户配备了非智能 UPS（无 USB/网络通讯接口），停电时 UPS 只能撑一段时间，NAS 却不知道市电已断，一旦 UPS 耗尽就会突然断电——轻则丢数据，重则伤硬盘。
+| `all_must_fail` | 进入自动倒计时 | 自动取消条件 | 总览连续次数 |
+| --- | --- | --- | --- |
+| `true`（默认） | 所有启用目标各自连续失败达到阈值 | 任意目标恢复 | 各目标最小值 |
+| `false` | 任一启用目标连续失败达到阈值 | 已无目标达到阈值 | 各目标最大值 |
 
-**UPS 看门狗**用一种巧妙的思路解决这个问题：停电时路由器也会断电，所以只要 Ping 路由器（或其他局域网设备），不通了就说明停电了，自动执行安全关机。零成本、零硬件改造，纯软件搞定。
+例如阈值为 2，A、B 交替掉线且下一次均恢复，两种策略都不会倒计时。如果只有 A 连续失败两次，仅关闭“全部目标失败”时触发。**从 v1 升级后请复核这一开关**，旧版实际一直按全部失败处理。
 
-## 功能特性
+| 状态 | 含义和后续行为 |
+| --- | --- |
+| `ONLINE` | 已加载配置、正常或恢复。全部失败策略允许部分设备离线。 |
+| `SUSPECT` | 出现异常，等待下一轮检测。瞬时抖动不会触发严重日志。 |
+| `COUNTDOWN` | 进入时记录一次 CRITICAL。剩余秒数按单调时钟计算，每秒刷新。自动倒计时期间加快复检，恢复后回到 `ONLINE`。 |
+| `SHUTTING_DOWN` | 到期后先执行 `sync`，再提交一次关机命令。此时无法取消，成功提交后锁定，避免重复关机。 |
+| `SHUTDOWN_FAILED` | 命令失败或超时，检查日志和权限。本轮不重试，检测到恢复后重新监控。 |
+| `STOPPED` | 收到停止信号，或启动时没有合法可用的配置。后者保留 Web 服务供修复。 |
 
-- **Ping 轮询检测** — 定时 Ping 一个或多个局域网设备（路由器、交换机、摄像头等），全部不通即判定断电
-- **Web 管理界面** — 暗色主题仪表盘，实时监控状态、管理目标、调整参数、查看日志
-- **多目标监控** — 支持添加多个监控目标，可单独启用/禁用，支持「全部失败才关机」或「任一失败即关机」两种策略
-- **灵活配置** — 检测间隔、Ping 超时、失败阈值、关机延迟均可自定义
-- **手动关机** — 提供紧急手动关机按钮，方便维护时使用
-- **原生应用** — 纯 Python 实现，零外部依赖，打包为飞牛 fnOS 原生 fpk 安装包，无需 Docker
-- **安装向导** — 安装时通过向导配置默认监控目标，开箱即用
+- **手动取消**会清零连续失败计数并回到 `ONLINE`。如果故障持续，需要重新达到阈值才再次倒计时。
+- **手动关机 API** 保留显式确认，共用配置的关机延迟和防重复逻辑。手动请求不随目标恢复自动取消，可以点击页面上的取消按钮。
+- **实际延迟**不再截断为 10 秒。设为 0 时立即提交，没有取消窗口。探测最多 8 个并发，常规检测按轮次起点计时，倒计时期间约每秒启动一轮，上一轮未完成时不会重叠。只有提交前已检测到的恢复才可阻止关机。
+- 单独的 `sync` 失败或 10 秒超时会写入错误日志，仍会请求系统正常关机。关机命令等待上限为 30 秒，超时后也不会在同一次断电中重试。
+- SIGTERM 或 SIGINT 中断等待，退出时写入 `STOPPED` 并清理 PID。停止信号到达同步期间时，返回后跳过关机。已交给系统的关机命令无法撤回。应用重启后从新检测开始，不重放旧状态文件。
 
-## 界面预览
+## 安装和配置
 
-![Web 管理界面](screenshots/web-ui.png)
+在 fnOS 应用中心使用本地安装，选择从 [Releases](https://github.com/rboyy/fnos_ups/releases) 获取或自行打包的 fpk。安装向导填写目标 IP、检测间隔和阈值。访问 `http://NAS_IP:5080/` 查看每个目标的状态、RTT、最近错误和检测时间。运行环境需提供 Linux `ping`、`sync`、`shutdown` 及相应权限。
 
-## 工作原理
+**只向受信任的管理员开放该端口。** 服务默认监听所有接口，无内置登录和 TLS。写请求会检查浏览器来源和 JSON 格式，这些检查不提供身份认证。请限制访问来源，勿直接暴露到公网。
 
+| config.json 字段 | 默认值 | 有效值 |
+| --- | --- | --- |
+| `targets` | 安装向导填写 | 至少一个启用目标，IPv4 或 IPv6 字面地址，IP 不可重复 |
+| `ping_interval` | 10 | 3～300 秒 |
+| `ping_timeout` | 3 | 1～10 秒 |
+| `failure_threshold` | 6 | 1～60 次 |
+| `shutdown_delay` | 30 | 0～120 秒 |
+| `all_must_fail` | true | JSON 布尔值 |
+
+配置示例使用文档保留地址，实际安装须换成能响应的本地设备。
+
+```json
+{
+  "targets": [
+    {"ip": "192.0.2.1", "name": "路由器", "enabled": true},
+    {"ip": "192.0.2.2", "name": "交换机", "enabled": true}
+  ],
+  "ping_interval": 10,
+  "ping_timeout": 3,
+  "failure_threshold": 6,
+  "shutdown_delay": 30,
+  "all_must_fail": true
+}
 ```
-  市电正常时                        市电中断时
-  ┌─────────┐                      ┌─────────┐
-  │  路由器  │ ← Ping 通 ✓          │  路由器  │ ← Ping 不通 ✗
-  └─────────┘                      └─────────┘
-       ↑                                ↑
-  ┌─────────┐                      ┌─────────┐
-  │   NAS   │ → 正常运行            │   NAS   │ → 连续N次失败
-  └─────────┘                      └─────────┘ → 安全关机！
-```
 
-1. 每隔 N 秒 Ping 一次配置的局域网目标设备
-2. 如果所有目标连续 M 次不可达，判定市电中断
-3. 执行 `sync` 刷盘 → 等待配置的延迟时间 → 执行 `shutdown -h now` 安全关机
+## 升级、热重载与回滚
 
-## 安装
+1. 升级前停止旧服务，保留当前版本的安装包和数据目录备份，尤其是 `config.json`。fnOS 启动脚本将 `UPS_DATA_DIR` 指向 `${TRIM_PKGVAR}/data`。直接启动未指定目录时沿用 `/vol2/@appdata/ups-watchdog/data`。
+2. v2 保留现有目录、配置键和向导字段。首次读取自动补默认值，将旧 IP 字符串列表、缺少名称或启用标记的对象、旧数字字符串和布尔值规范化，并原子替换有效配置。空列表或全禁用时可在页面添加或重新启用目标。非法配置不会自动覆盖原文件。
+3. 升级后核对页面版本、策略、阈值、延迟及各目标的检测结果。Web 修改校验通过即生效，外部修改约每秒检查一次。有效配置发生变化时丢弃旧检测结果、清零计数并取消尚未提交的倒计时。无效的热重载保留上一份有效配置，页面显示 `config_error`。外部编辑建议以完整文件原子替换。
+4. 回滚时先停用 v2，使用升级前保留的版本和配置备份恢复，启动后核对目标与日志。源码基线为 `v1.0.3`（`48ee7de`）。旧版仍有延迟截断和取消失效的问题。
 
-### 方式一：直接下载 fpk 安装（推荐）
+## 接口和运行文件
 
-1. 前往 [Releases](https://github.com/rboyy/fnos_ups/releases) 页面下载最新版 `ups-watchdog.fpk`
-2. 打开飞牛 fnOS Web 管理界面 → 应用中心 → 右上角「安装本地应用」
-3. 选择下载的 fpk 文件，按向导配置监控目标 IP（建议填路由器网关）
-4. 安装完成后自动启动，访问 `http://NAS_IP:5080` 进入管理界面
+`status.json` 和 `GET /api/status` 保留原有字段，增加 `state`、`countdown_remaining`（秒，非倒计时为 0）、`countdown_id`、`manual`、`config_revision`、`config_error`。每个启用目标包含 `success`、`rtt`（毫秒）、`error`、`checked_at` 和 `consecutive_fails`。未检测或探测工具异常时 `success` 为 null。总览失败数按策略判定的异常轮次累计。
 
-### 方式二：源码打包
+| 请求 | 用途 |
+| --- | --- |
+| `GET /api/config`、`PUT /api/config` | 获取配置或提交部分字段，修改串行校验并原子保存 |
+| `POST /api/targets`、`DELETE /api/targets/{ip}` | 添加或删除目标，不能删除最后一个启用目标 |
+| `POST /api/targets/{ip}/toggle`、`POST /api/targets/{ip}/ping` | 切换启用或测试已配置的 IP |
+| `GET /api/logs?lines=100`、`POST /api/logs/clear` | 读取最多 500 行或清空 `watchdog.log` |
+| `POST /api/countdown/cancel` | 发送当前状态中的 `{"countdown_id":"当前编号"}`，过期或无可取消的倒计时返回 409 |
+| `POST /api/shutdown/cancel` | 兼容旧路径，允许空对象，只取消当前倒计时 |
+| `POST /api/shutdown` | 保留手动关机接口，须显式提供 `confirm` 值 `SHUTDOWN`，重复请求返回 409 |
+
+带请求体时使用 `Content-Type: application/json`，最大 64 KiB。可用进程环境变量 `WEB_HOST`、`WEB_PORT` 调整监听地址。默认关机命令为 `shutdown -h now`，只允许通过进程环境 `UPS_SHUTDOWN_CMD` 替换，按参数拆分且不经过 shell。单独替换关机命令仍会进行真实探测和同步，离线验证请使用下方测试。
+
+## 离线验证
+
+从仓库根目录运行，无需安装依赖或启动正式服务。
 
 ```bash
-# 克隆仓库
-git clone https://github.com/rboyy/fnos_ups.git
-cd fnos_ups
-
-# 打包 app.tgz
-COPYFILE_DISABLE=1 tar czf app.tgz -C app bin ui www
-
-# 打包 fpk
-TMPDIR=$(mktemp -d)
-cp app.tgz manifest ICON.PNG ICON_256.PNG "$TMPDIR/"
-cp -R cmd config wizard "$TMPDIR/"
-COPYFILE_DISABLE=1 tar czf ups-watchdog.fpk -C "$TMPDIR" .
-rm -rf "$TMPDIR"
+python3 -m unittest discover -s tests -v
 ```
 
-## 配置说明
+测试使用模拟时钟、探测和命令执行器。进程测试仅监听回环地址，使用临时数据目录和只含测试替身的 PATH，验证真实 SIGTERM、PID 清理、状态落盘及命令顺序。HTTP 测试覆盖并发写入、错误输入、目标管理和取消。安装回调在临时目录验证，不访问 NAS。
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| 检测间隔 | 10 秒 | 每隔多少秒 Ping 一次目标设备 |
-| Ping 超时 | 3 秒 | 单次 Ping 的超时时间 |
-| 失败阈值 | 6 次 | 连续失败多少次后触发关机 |
-| 关机延迟 | 30 秒 | 关机前等待时间，用于数据同步 |
-| 全部失败才关机 | 开启 | 开启=所有目标都不通才关机；关闭=任一目标不通即关机 |
+## 源码打包
 
-**推荐配置**：检测间隔 10 秒 × 失败阈值 6 次 = 连续 60 秒无响应后关机。UPS 续航超过 2 分钟即可保证安全关机。
+在 Linux 仓库根目录运行。只将运行时代码和 fnOS 元数据放入包内。
 
-## 项目结构
-
+```bash
+(
+  set -eu
+  stage=$(mktemp -d ./.fpk-stage.XXXXXX)
+  trap 'rm -rf "$stage"' EXIT
+  tar --exclude='__pycache__' --exclude='*.py[co]' -czf "$stage/app.tgz" -C app bin ui www
+  cp manifest ICON.PNG ICON_256.PNG "$stage/"
+  cp -R cmd config wizard "$stage/"
+  tar -czf ups-watchdog-2.0.0.fpk -C "$stage" .
+)
 ```
-fnos_ups/
-├── app/
-│   ├── bin/
-│   │   └── main.py           # 主程序（看门狗 + Web 服务器）
-│   ├── ui/
-│   │   ├── config            # 桌面快捷方式配置
-│   │   └── images/           # 应用图标
-│   └── www/
-│       ├── index.html        # Web 管理界面
-│       ├── css/style.css     # 样式
-│       └── js/app.js         # 前端逻辑
-├── cmd/
-│   ├── main                  # 应用生命周期管理（start/stop/status）
-│   ├── install_init          # 安装初始化脚本
-│   └── install_callback      # 安装向导回调脚本
-├── config/
-│   ├── privilege             # 权限配置（需 root 执行关机）
-│   └── resource              # 资源配置
-├── wizard/
-│   └── install               # 安装向导表单定义
-├── manifest                  # 应用元数据
-├── ICON.PNG                  # 应用图标（大）
-└── ICON_256.PNG              # 应用图标（256px）
-```
-
-## 技术细节
-
-- **纯 Python stdlib**：使用 `http.server` + `threading` + `subprocess`，零外部依赖，不需要 pip install
-- **单进程双线程**：主线程运行 HTTP 服务器（端口 5080），守护线程运行 Ping 轮询
-- **路径解析**：使用 `os.path.realpath(__file__)` 定位应用目录，兼容 fnOS 的安装路径规范
-- **数据持久化**：配置存储在 `/vol2/@appdata/ups-watchdog/data/config.json`，应用重启后自动加载
-- **安全关机**：先 `sync` 刷盘，再等延迟时间，最后 `shutdown -h now`
-
-## 常见问题
-
-**Q：为什么选路由器作为监控目标？**
-A：路由器和 NAS 通常共用一个电源环境。停电时路由器也会断电，所以 Ping 不通路由器 = 停电了。而且路由器 7×24 在线，不会误判。
-
-**Q：会不会因为网络波动误关机？**
-A：默认配置需要连续 6 次（共 60 秒）所有目标都不可达才会触发关机。你也可以添加多个目标（路由器 + 交换机 + 摄像头），进一步降低误判概率。
-
-**Q：关机后 UPS 还有电，来电了 NAS 能自动开机吗？**
-A：取决于 NAS 的 BIOS 设置。大多数 NAS 支持设置「来电自动开机」（AC Power Recovery），在 BIOS 中开启即可。UPS 看门狗只负责安全关机，来电后的开机由硬件 BIOS 处理。
-
-**Q：支持其他 NAS 系统吗？**
-A：当前打包为飞牛 fnOS 的 fpk 格式。核心逻辑是纯 Python，理论上可以适配任何 Linux NAS 系统，只需要调整打包格式和路径配置。
 
 ## 致谢
 
-灵感来源于飞牛社区帖子 [《开发非智能交互UPS自动关机套件》](https://club.fnnas.com/forum.php?mod=viewthread&tid=14656)，感谢原作者的思路。
+灵感来源于飞牛社区帖子 [《开发非智能交互UPS自动关机套件》](https://club.fnnas.com/forum.php?mod=viewthread&tid=14656)。感谢原作者的分享。
 
-## 相关链接
-
-- [RBoy 博客](https://rboyy.github.io/) — 作者的个人博客，分享折腾 NAS、Docker、智能家居的心得
-- [飞牛 fnOS](https://www.fnnas.com/) — 飞牛 NAS 官方网站
-- [飞牛社区](https://club.fnnas.com/) — 飞牛用户交流论坛
-
-## License
-
-[MIT License](LICENSE)
+[RBoy 博客](https://rboyy.github.io/) · [飞牛 fnOS](https://www.fnnas.com/) · [飞牛社区](https://club.fnnas.com/) · [MIT License](LICENSE)

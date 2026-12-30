@@ -5,7 +5,7 @@ const API = {
     config: '/api/config',
     targets: '/api/targets',
     logs: '/api/logs',
-    shutdown: '/api/shutdown',
+    cancel: '/api/countdown/cancel',
 };
 
 // --- Toast ---
@@ -35,9 +35,15 @@ function toast(msg, type = 'success', duration = 3000) {
 
 // --- API helpers ---
 async function apiGet(url) {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+        const res = await fetch(url, {signal: controller.signal});
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return await res.json();
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 async function apiPost(url, body = {}) {
@@ -70,115 +76,117 @@ async function apiDelete(url) {
 }
 
 // --- Status ---
-async function refreshStatus() {
+const byId = id => document.getElementById(id);
+let revision = null;
+let dirty = false;
+let loading = false;
+let countdownId = null;
+
+function notice(message) {
+    byId('notice').hidden = !message;
+    byId('notice').textContent = message || '';
+}
+
+async function refreshStatus(force = false) {
+    if (loading) return;
+    loading = true;
     try {
         const status = await apiGet(API.status);
         updateStatusBar(status);
+        const current = [status.started_at, status.config_revision].join('/');
+        if (force || revision !== current) {
+            const cfg = await apiGet(API.config);
+            renderTargets(cfg.targets);
+            if (!dirty) populateConfigForm(cfg);
+            revision = current;
+        }
         updateTargetStatuses(status);
     } catch (e) {
-        console.error('获取状态失败:', e);
+        notice('刷新失败，显示的数据可能已过期。' + e.message);
+    } finally {
+        loading = false;
     }
 }
 
 function updateStatusBar(status) {
-    const indicator = document.getElementById('powerIndicator');
-    const dot = indicator.querySelector('.dot');
-    const label = indicator.querySelector('.label');
+    const indicator = byId('powerIndicator');
+    const level = {
+        ONLINE: 'ok', SUSPECT: 'warn', COUNTDOWN: 'danger',
+        SHUTTING_DOWN: 'danger', SHUTDOWN_FAILED: 'danger', STOPPED: 'warn',
+    }[status.state];
+    indicator.className = 'status-indicator ' + level;
+    byId('state').textContent = status.state;
+    indicator.querySelector('.label').textContent = status.message;
+    byId('statChecks').textContent = '检测 ' + status.total_checks;
+    byId('statFails').textContent = '失败 ' + status.total_fails;
+    byId('statConsec').textContent = '连续 ' + status.consecutive_fails;
+    byId('statLastCheck').textContent = '最后检测 ' + (status.last_check || '—');
+    byId('version').textContent = 'v' + status.version;
+    const warning = status.running ? '配置未生效，沿用上次有效配置。' : '监控未启动。';
+    notice(status.config_error ? warning + status.config_error : '');
 
-    indicator.className = 'status-indicator';
+    countdownId = status.countdown_id;
+    byId('countdown').hidden = status.state !== 'COUNTDOWN';
+    byId('seconds').textContent = status.countdown_remaining;
+    byId('countdownHint').textContent = status.manual
+        ? '手动关机请求。取消后将继续监控。'
+        : '检测到恢复时将自动取消。手动取消会重新累计失败次数。';
+}
 
-    if (!status.running) {
-        indicator.classList.add('warn');
-        label.textContent = '看门狗未运行';
-    } else if (status.power_ok === false) {
-        indicator.classList.add('danger');
-        label.textContent = status.message || '市电中断！';
-    } else if (status.consecutive_fails > 0) {
-        indicator.classList.add('warn');
-        label.textContent = status.message || '网络异常';
-    } else {
-        indicator.classList.add('ok');
-        label.textContent = '市电正常';
-    }
-
-    document.getElementById('statChecks').textContent = `检测: ${status.total_checks || 0}`;
-    document.getElementById('statFails').textContent = `失败: ${status.total_fails || 0}`;
-    document.getElementById('statConsec').textContent = `连续: ${status.consecutive_fails || 0}`;
-    document.getElementById('statLastCheck').textContent = `最后: ${status.last_check || '-'}`;
-
-    if (status.version) {
-        document.getElementById('version').textContent = `v${status.version}`;
+async function cancelCountdown() {
+    if (!countdownId) return;
+    byId('btnCancel').disabled = true;
+    try {
+        const reply = await apiPost(API.cancel, {countdown_id: countdownId});
+        toast(reply.message);
+    } catch (e) {
+        toast(e.message, 'error');
+    } finally {
+        await refreshStatus();
+        byId('btnCancel').disabled = false;
     }
 }
 
 // --- Targets ---
-let currentConfig = {};
-
-async function refreshConfig() {
-    try {
-        currentConfig = await apiGet(API.config);
-        renderTargets(currentConfig.targets || []);
-        populateConfigForm(currentConfig);
-    } catch (e) {
-        console.error('获取配置失败:', e);
-    }
-}
-
 function updateTargetStatuses(status) {
-    const items = document.querySelectorAll('.target-item');
-    const targetMap = {};
-    (status.targets || []).forEach(t => { targetMap[t.ip] = t; });
-
-    items.forEach(item => {
-        const ip = item.dataset.ip;
-        const info = targetMap[ip];
-        const statusDot = item.querySelector('.target-status');
-        const rttEl = item.querySelector('.target-rtt');
-
-        if (!info) {
-            statusDot.className = 'target-status unknown';
-            if (rttEl) rttEl.textContent = '';
-        } else if (info.success) {
-            statusDot.className = 'target-status online';
-            if (rttEl) rttEl.textContent = `${info.rtt}ms`;
-        } else {
-            statusDot.className = 'target-status offline';
-            if (rttEl) rttEl.textContent = '离线';
-        }
+    const targets = new Map(status.targets.map(t => [t.ip, t]));
+    document.querySelectorAll('.target-item').forEach(item => {
+        const info = targets.get(item.dataset.ip);
+        const disabled = item.classList.contains('disabled');
+        const known = info && info.success !== null;
+        const level = !known ? 'unknown' : info.success ? 'online' : 'offline';
+        const label = disabled ? '已禁用' : !known ? (info?.error ? '检测异常' : '待检测')
+            : info.success ? '在线' : '离线';
+        const rtt = info?.rtt == null ? '—' : info.rtt + ' ms';
+        item.querySelector('.target-status').className = 'target-status ' + level;
+        item.querySelector('.target-metrics').textContent = disabled ? label :
+            `${label} · RTT ${rtt} · 连续失败 ${info?.consecutive_fails ?? 0} 次`;
+        item.querySelector('.target-check').textContent =
+            [info?.checked_at, info?.error].filter(Boolean).join(' · ');
     });
 }
 
 function renderTargets(targets) {
-    const container = document.getElementById('targetList');
-
-    if (!targets || targets.length === 0) {
-        container.innerHTML = '<div class="empty-state">暂无监控目标，点击上方「添加」按钮</div>';
-        return;
+    const container = byId('targetList');
+    container.replaceChildren();
+    if (!targets.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-state';
+        empty.textContent = '暂无监控目标，点击上方「添加」按钮';
+        container.append(empty);
     }
-
-    container.innerHTML = targets.map(t => `
-        <div class="target-item ${t.enabled ? '' : 'disabled'}" data-ip="${escHtml(t.ip)}">
-            <span class="target-status unknown"></span>
-            <div class="target-info">
-                <div class="target-name">${escHtml(t.name || t.ip)}</div>
-                <div class="target-ip">${escHtml(t.ip)}</div>
-            </div>
-            <span class="target-rtt"></span>
-            <div class="target-actions">
-                <button class="btn btn-sm" onclick="pingTest('${escHtml(t.ip)}')" title="Ping 测试">Ping</button>
-                <button class="btn btn-sm" onclick="toggleTarget('${escHtml(t.ip)}')" title="${t.enabled ? '禁用' : '启用'}">
-                    ${t.enabled ? '禁用' : '启用'}
-                </button>
-                <button class="btn btn-sm" onclick="deleteTarget('${escHtml(t.ip)}')" title="删除" style="color:var(--danger)">删除</button>
-            </div>
-        </div>
-    `).join('');
-}
-
-function escHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+    for (const t of targets) {
+        const row = byId('targetTemplate').content.firstElementChild.cloneNode(true);
+        row.dataset.ip = t.ip;
+        row.classList.toggle('disabled', !t.enabled);
+        row.querySelector('.target-name').textContent = t.name;
+        row.querySelector('.target-ip').textContent = t.ip;
+        row.querySelector('.toggle').textContent = t.enabled ? '禁用' : '启用';
+        row.querySelector('.test').addEventListener('click', () => pingTest(t.ip));
+        row.querySelector('.toggle').addEventListener('click', () => toggleTarget(t.ip));
+        row.querySelector('.delete').addEventListener('click', () => deleteTarget(t.ip));
+        container.append(row);
+    }
 }
 
 // --- Config Form ---
@@ -186,7 +194,7 @@ function populateConfigForm(cfg) {
     document.getElementById('pingInterval').value = cfg.ping_interval || 10;
     document.getElementById('pingTimeout').value = cfg.ping_timeout || 3;
     document.getElementById('failThreshold').value = cfg.failure_threshold || 6;
-    document.getElementById('shutdownDelay').value = cfg.shutdown_delay || 30;
+    document.getElementById('shutdownDelay').value = cfg.shutdown_delay ?? 30;
     document.getElementById('allMustFail').checked = cfg.all_must_fail !== false;
 }
 
@@ -215,7 +223,7 @@ async function addTarget(ip, name) {
     try {
         await apiPost(API.targets, { ip, name });
         toast(`已添加 ${ip}`);
-        await refreshConfig();
+        await refreshStatus(true);
         closeModal();
     } catch (e) {
         toast(e.message, 'error');
@@ -227,7 +235,7 @@ async function deleteTarget(ip) {
     try {
         await apiDelete(`${API.targets}/${ip}`);
         toast(`已删除 ${ip}`);
-        await refreshConfig();
+        await refreshStatus(true);
     } catch (e) {
         toast(e.message, 'error');
     }
@@ -237,7 +245,7 @@ async function toggleTarget(ip) {
     try {
         const data = await apiPost(`${API.targets}/${ip}/toggle`);
         toast(data.message);
-        await refreshConfig();
+        await refreshStatus(true);
     } catch (e) {
         toast(e.message, 'error');
     }
@@ -259,17 +267,17 @@ async function pingTest(ip) {
 
 async function saveConfig() {
     const cfg = {
-        targets: currentConfig.targets || [],
-        ping_interval: parseInt(document.getElementById('pingInterval').value),
-        ping_timeout: parseInt(document.getElementById('pingTimeout').value),
-        failure_threshold: parseInt(document.getElementById('failThreshold').value),
-        shutdown_delay: parseInt(document.getElementById('shutdownDelay').value),
-        all_must_fail: document.getElementById('allMustFail').checked,
+        ping_interval: byId('pingInterval').valueAsNumber,
+        ping_timeout: byId('pingTimeout').valueAsNumber,
+        failure_threshold: byId('failThreshold').valueAsNumber,
+        shutdown_delay: byId('shutdownDelay').valueAsNumber,
+        all_must_fail: byId('allMustFail').checked,
     };
     try {
         await apiPut(API.config, cfg);
         toast('设置已保存');
-        currentConfig = cfg;
+        dirty = false;
+        await refreshStatus(true);
     } catch (e) {
         toast(e.message, 'error');
     }
@@ -299,13 +307,14 @@ function closeModal() {
 
 // --- Init ---
 document.addEventListener('DOMContentLoaded', () => {
+    byId('btnCancel').addEventListener('click', cancelCountdown);
+    byId('configForm').addEventListener('input', () => { dirty = true; });
+
     // 按钮事件
     document.getElementById('btnAddTarget').addEventListener('click', openModal);
     document.getElementById('btnRefresh').addEventListener('click', () => {
-        refreshStatus();
-        refreshConfig();
+        refreshStatus(true);
         refreshLogs();
-        toast('已刷新');
     });
     document.getElementById('btnClearLog').addEventListener('click', clearLogs);
 
@@ -333,11 +342,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // 初始加载
-    refreshConfig();
     refreshStatus();
     refreshLogs();
 
     // 定时刷新
-    setInterval(refreshStatus, 5000);
+    setInterval(refreshStatus, 1000);
     setInterval(refreshLogs, 8000);
 });

@@ -1,39 +1,29 @@
 #!/bin/bash
 
-CONFIG_FILE="${TRIM_PKGVAR}/data/config.json"
-
-# 将安装向导中用户填写的配置写入 config.json
-# 注意: wizard 变量是 shell 变量，需要直接用 $ 替换传进 python
-if [ -n "${wizard_default_target}" ]; then
-    python3 -c "
-import json
-
-config_file = '${CONFIG_FILE}'
-try:
-    with open(config_file, 'r') as f:
-        cfg = json.load(f)
-except:
-    cfg = {}
-
-target_ip = '${wizard_default_target}'.strip()
-target_name = '${wizard_default_target_name}'.strip() or target_ip
-ping_interval = '${wizard_ping_interval}'.strip()
-failure_threshold = '${wizard_failure_threshold}'.strip()
-
-if target_ip:
-    cfg['targets'] = [{'ip': target_ip, 'name': target_name, 'enabled': True}]
-
-cfg['ping_interval'] = int(ping_interval) if ping_interval.isdigit() else 10
-cfg['failure_threshold'] = int(failure_threshold) if failure_threshold.isdigit() else 6
-cfg.setdefault('ping_timeout', 3)
-cfg.setdefault('shutdown_delay', 30)
-cfg.setdefault('all_must_fail', True)
-
-with open(config_file, 'w') as f:
-    json.dump(cfg, f, indent=2, ensure_ascii=False)
-
-print('Wizard config written:', json.dumps(cfg, ensure_ascii=False))
-"
+# 保留无向导安装流程。表单值按参数传递，名称中的引号按原文保存。
+if [ -z "${wizard_default_target+x}" ]; then
+    exit 0
 fi
 
-exit 0
+python3 -B - "${TRIM_APPDEST}/bin" "${TRIM_PKGVAR}/data/config.json" \
+    "$wizard_default_target" "$wizard_default_target_name" \
+    "${wizard_ping_interval:-10}" "${wizard_failure_threshold:-6}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+_, app_bin, filename, ip, name, interval, threshold = sys.argv
+sys.path.insert(0, app_bin)
+from configuration import normalize_config, write_json
+
+path = Path(filename)
+try:
+    cfg = json.loads(path.read_text("utf-8")) if path.exists() else {}
+    if not isinstance(cfg, dict):
+        raise ValueError("配置必须为 JSON 对象")
+    cfg.update(targets=[{"ip": ip, "name": name, "enabled": True}],
+               ping_interval=interval, failure_threshold=threshold)
+    write_json(path, normalize_config(cfg, legacy=True))
+except (ValueError, OSError) as exc:
+    sys.exit(f"安装配置错误：{exc}")
+PY
