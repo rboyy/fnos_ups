@@ -98,21 +98,34 @@ python3 -m unittest discover -s tests -v
 
 测试使用模拟时钟、探测和命令执行器。进程测试仅监听回环地址，使用临时数据目录和只含测试替身的 PATH，验证真实 SIGTERM、PID 清理、状态落盘及命令顺序。HTTP 测试覆盖并发写入、错误输入、目标管理和取消。安装回调在临时目录验证，不访问 NAS。
 
-## 源码打包
+## 自动构建与发布
 
-在 Linux 仓库根目录运行。只将运行时代码和 fnOS 元数据放入包内。
+`.github/workflows/build.yml` 在推送到 `main`、Pull Request 和手动触发时运行：先用 Python 3.9 与 3.13 跑离线单测，再分别构建 `x86`、`arm`、`all` 三份 fpk 并作为 Actions 产物上传。推送 `v*` 标签时，工作流会先校验标签与 `manifest` 的 `version` 一致，通过后创建一个 GitHub Release，附上三份安装包和 `SHA256SUMS`。
+
+应用只包含 Python 标准库、Web 静态资源和 fnOS 元数据，没有特定架构的二进制，三份安装包的代码完全相同，只是 `manifest` 的 `platform` 不同：
+
+| 安装包 | `platform` | 适用设备 |
+| --- | --- | --- |
+| `ups-watchdog-<version>-x86.fpk` | `x86` | x86_64 飞牛 NAS |
+| `ups-watchdog-<version>-arm.fpk` | `arm` | ARM64（aarch64）飞牛 NAS |
+| `ups-watchdog-<version>-all.fpk` | `all` | 两种架构都能装，适合不确定架构时使用 |
+
+本地构建（Linux 或 macOS，只需要 bash 和 tar），产物默认写到 `dist/`：
 
 ```bash
-(
-  set -eu
-  stage=$(mktemp -d ./.fpk-stage.XXXXXX)
-  trap 'rm -rf "$stage"' EXIT
-  tar --exclude='__pycache__' --exclude='*.py[co]' -czf "$stage/app.tgz" -C app bin ui www
-  cp manifest ICON.PNG ICON_256.PNG "$stage/"
-  cp -R cmd config wizard "$stage/"
-  tar -czf ups-watchdog-2.0.0.fpk -C "$stage" .
-)
+bash scripts/build_fpk.sh x86
+bash scripts/build_fpk.sh arm
+bash scripts/build_fpk.sh all
 ```
+
+发布新版本：先改 `manifest` 的 `version` 并提交到 `main`，再打同名标签推送，例如版本 `2.0.0`：
+
+```bash
+git tag v2.0.0
+git push origin v2.0.0
+```
+
+标签与 `manifest` 版本不一致时工作流会直接失败，不会发布。发布后到仓库 Releases 下载对应架构的 fpk 和校验和即可。
 
 ## 致谢
 
