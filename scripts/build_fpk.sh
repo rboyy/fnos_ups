@@ -73,11 +73,12 @@ grep -Eq "^version[[:space:]]*=[[:space:]]*${VERSION}[[:space:]]*$" "$CHECK/mani
 for required in manifest app.tgz ICON.PNG ICON_256.PNG config/privilege config/resource wizard/install; do
     [[ -f "$CHECK/$required" ]] || { echo "自检失败：包内缺少 $required" >&2; exit 1; }
 done
+tar -tzf "$CHECK/app.tgz" > "$WORK/app-list.txt"
 for required in bin/main.py bin/watchdog.py bin/configuration.py ui/config www/index.html www/js/app.js; do
-    tar -tzf "$CHECK/app.tgz" | grep -Eq "^(\./)?${required}$" ||
+    grep -Eq "^(\./)?${required}$" "$WORK/app-list.txt" ||
         { echo "自检失败：app.tgz 缺少 $required" >&2; exit 1; }
 done
-if tar -tzf "$CHECK/app.tgz" | grep -Eq '(__pycache__|\.py[co]$)'; then
+if grep -Eq '(__pycache__|\.py[co]$)' "$WORK/app-list.txt"; then
     echo "自检失败：app.tgz 含 Python 缓存" >&2
     exit 1
 fi
